@@ -28,10 +28,11 @@ async def step(dut, rom, io_in=0):
     uo = int(dut.uo_out.value)
     return rom_addr, io_en, uo & 0x0F, (uo >> 4) & 1
 
-async def run(dut, rom, steps=40, io_in=0):
+async def run(dut, rom, steps=40, io_in=0, test_n=1):
     """Reset the chip, run a fixed number of steps, return the final (acc, cy)."""
     cocotb.start_soon(Clock(dut.clk, 10, unit="us").start())
     await reset(dut)
+    dut.uio_in.value = test_n << 7   # TEST pin level (1 = not asserted)
     for _ in range(steps):
         _, _, acc, cy = await step(dut, rom, io_in)
     return acc, cy
@@ -135,3 +136,59 @@ async def test_isz_loop(dut):
     put(rom, 0x005, [0xA1] + halt(0x006))   # after loop: LD R1, spin
     acc, cy = await run(dut, rom)
     assert acc == 4                         # R0 goes 12->13->14->15->0, so 4 passes
+
+@cocotb.test()
+async def test_jcn_carry(dut):
+    rom = load([0xFA, 0x12, 0x10])          # STC, JCN "carry is set" -> 0x010
+    put(rom, 0x003, [0xD1] + halt(0x004))   # wrong path
+    put(rom, 0x010, [0xD7] + halt(0x011))   # target
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+@cocotb.test()
+async def test_jcn_inverted(dut):
+    rom = load([0xD3, 0x1C, 0x10])          # LDM 3, JCN "acc is NOT zero" -> 0x010
+    put(rom, 0x003, [0xD1] + halt(0x004))   # wrong path
+    put(rom, 0x010, [0xD7] + halt(0x011))   # target
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+@cocotb.test()
+async def test_jcn_test_pin_low(dut):
+    rom = load([0x11, 0x10])                # JCN "TEST pin is 0" -> 0x010
+    put(rom, 0x002, [0xD1] + halt(0x003))   # wrong path
+    put(rom, 0x010, [0xD7] + halt(0x011))   # target
+    acc, cy = await run(dut, rom, test_n=0)
+    assert acc == 7
+
+@cocotb.test()
+async def test_jcn_test_pin_high(dut):
+    rom = load([0x11, 0x10])                # same program, but the pin is 1: no jump
+    put(rom, 0x002, [0xD7] + halt(0x003))   # fall-through path
+    put(rom, 0x010, [0xD1] + halt(0x011))   # wrong path
+    acc, cy = await run(dut, rom, test_n=1)
+    assert acc == 7
+
+@cocotb.test()
+async def test_jin(dut):
+    rom = load([0x20, 0x20, 0x31])          # FIM R0R1 = 0x20, JIN R0R1
+    put(rom, 0x003, [0xD1] + halt(0x004))   # wrong path
+    put(rom, 0x020, [0xD7] + halt(0x021))   # target (low byte comes from R0R1)
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+@cocotb.test()
+async def test_fin_high_nibble(dut):
+    rom = load([0x20, 0x40, 0x32, 0xA2])    # FIM R0R1 = 0x40, FIN R2R3, LD R2
+    put(rom, 0x004, halt(0x004))
+    rom[0x040] = 0xA5                       # the data byte FIN should fetch
+    acc, cy = await run(dut, rom)
+    assert acc == 0xA
+
+@cocotb.test()
+async def test_fin_low_nibble(dut):
+    rom = load([0x20, 0x40, 0x32, 0xA3])    # FIM R0R1 = 0x40, FIN R2R3, LD R3
+    put(rom, 0x004, halt(0x004))
+    rom[0x040] = 0xA5
+    acc, cy = await run(dut, rom)
+    assert acc == 0x5
