@@ -453,3 +453,184 @@ async def test_ram_port_and_wpm(dut):
     await run(dut, rom, io=io)
     assert io.ram_ports == {(0, 2): 4}
     assert io.wpm == [9]
+
+
+
+# ----------------------------------------------------------------------------
+# Mini assembler for the manual's listing style, plus programs from the manual
+# ----------------------------------------------------------------------------
+
+FIXED = {"NOP": 0x00, "WRM": 0xE0, "WMP": 0xE1, "WRR": 0xE2, "WPM": 0xE3, "WR0": 0xE4, "WR1": 0xE5,
+         "WR2": 0xE6, "WR3": 0xE7, "SBM": 0xE8, "RDM": 0xE9, "RDR": 0xEA, "ADM": 0xEB,
+         "RD0": 0xEC, "RD1": 0xED, "RD2": 0xEE, "RD3": 0xEF, "CLB": 0xF0, "CLC": 0xF1,
+         "IAC": 0xF2, "CMC": 0xF3, "CMA": 0xF4, "RAL": 0xF5, "RAR": 0xF6, "TCC": 0xF7,
+         "DAC": 0xF8, "TCS": 0xF9, "STC": 0xFA, "DAA": 0xFB, "KBP": 0xFC, "DCL": 0xFD}
+WITH_REG = {"INC": 0x60, "ADD": 0x80, "SUB": 0x90, "LD": 0xA0, "XCH": 0xB0, "LDM": 0xD0, "BBL": 0xC0}
+WITH_PAIR = {"SRC": 0x21, "FIN": 0x30, "JIN": 0x31}
+
+
+def assemble(source):
+    """Assemble a listing written like the manual's (ORG, labels ending in a comma). Returns a ROM."""
+    lines = []                                    # (address, mnemonic, operands)
+    labels = {}
+    addr = 0
+    for text in source.splitlines():
+        text = text.split("/")[0].strip()         # comments start with "/"
+        if not text:
+            continue
+        if "," in text.split()[0]:                # a label like "L1,"
+            label, text = text.split(",", 1)
+            labels[label.strip()] = addr
+            text = text.strip()
+            if not text:
+                continue
+        words = text.split()
+        mnemonic, operands = words[0].upper(), words[1:]
+        if mnemonic == "ORG":
+            addr = int(operands[0], 0)
+            continue
+        lines.append((addr, mnemonic, operands))
+        addr += 2 if mnemonic in ("FIM", "JCN", "ISZ", "JUN", "JMS") else 1
+
+    def value(word):                              # a number or a label
+        return labels[word] if word in labels else int(word, 0)
+
+    rom = bytearray(4096)
+    for addr, mnemonic, ops in lines:
+        if mnemonic in FIXED:
+            code = [FIXED[mnemonic]]
+        elif mnemonic in WITH_REG:
+            code = [WITH_REG[mnemonic] | value(ops[0])]
+        elif mnemonic in WITH_PAIR:
+            code = [WITH_PAIR[mnemonic] | (int(ops[0][:-1]) << 1)]   # "2P" = register pair 2
+        elif mnemonic == "FIM":
+            code = [0x20 | (int(ops[0][:-1]) << 1), value(ops[1]) & 0xFF]
+        elif mnemonic == "JCN":
+            code = [0x10 | value(ops[0]), value(ops[1]) & 0xFF]
+        elif mnemonic == "ISZ":
+            code = [0x70 | value(ops[0]), value(ops[1]) & 0xFF]
+        elif mnemonic in ("JUN", "JMS"):
+            target = value(ops[0])
+            code = [(0x40 if mnemonic == "JUN" else 0x50) | (target >> 8), target & 0xFF]
+        elif mnemonic == "DB":                    # one raw data byte
+            code = [value(ops[0]) & 0xFF]
+        else:
+            raise ValueError(f"unknown mnemonic {mnemonic}")
+        rom[addr:addr + len(code)] = bytes(code)
+    return rom
+
+
+@cocotb.test()
+async def test_manual_4_1_page_boundary(dut):
+    # Manual 4.1 / 3.7.3: a JCN in the last two bytes of a page jumps to the NEXT page
+    rom = assemble("""
+        ORG 0
+        JUN START
+        ORG 0xC8
+    WRONG, LDM 1                / page 0 target: wrong
+    S1,    JUN S1
+        ORG 0xFD
+    START, LDM 5                / acc is not zero
+           JCN 12 WRONG         / at 0xFE-0xFF: jump if acc is not zero, target low byte 0xC8
+        ORG 0x1C8
+           LDM 7                / page 1 target: right
+    S2,    JUN S2
+    """)
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+
+@cocotb.test()
+async def test_manual_3_jin_at_page_end(dut):
+    # Manual 3.7.2: JIN in the last location of a page lands on the next page (0x115, not 0x015)
+    rom = assemble("""
+        ORG 0
+        FIM 0P 0x15
+        JUN GO
+        ORG 0x15
+        LDM 1                   / wrong: same page
+    S1, JUN S1
+        ORG 0xFF
+    GO, JIN 0P                  / the JIN sits at 0xFF
+        ORG 0x115
+        LDM 7                   / right: next page
+    S2, JUN S2
+    """)
+    # FIM at 0, JUN at 2 -> GO; but GO is reached through JUN (target 0x0FF)
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+
+@cocotb.test()
+async def test_manual_3_isz_at_page_end(dut):
+    # Manual 3.7.4: ISZ in the last two bytes of a page, result non-zero: target on the NEXT page
+    rom = assemble("""
+        ORG 0
+        JUN START
+        ORG 0x3FD
+    START, LDM 1
+        XCH 3                   / R3 = 1, so ISZ makes it 2 (not zero): jump
+        ORG 0x3FE
+        ISZ 3 0x11              / at 0x3FE-0x3FF: target low byte 0x11
+        ORG 0x011
+        LDM 1                   / wrong: page 0
+    S1, JUN S1
+        ORG 0x411
+        LDM 7                   / right: page 4
+    S2, JUN S2
+    """)
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+
+@cocotb.test()
+async def test_manual_3_fin_at_page_end(dut):
+    # Manual 3.3.2: FIN in the last location of a page reads from the NEXT page (0x13C, not 0x03C)
+    rom = assemble("""
+        ORG 0
+        FIM 0P 0x3C
+        JUN GO
+        ORG 0x3C
+        DB 0x11                 / wrong page: 0x11
+        ORG 0xFF
+    GO, FIN 7P                  / the FIN sits at 0xFF
+        LD 14                   / R14 = high nibble of the fetched byte
+    S1, JUN S1
+        ORG 0x13C
+        DB 0x62                 / right page: 0x62, so R14 = 6
+    """)
+    acc, cy = await run(dut, rom)
+    assert acc == 6
+
+
+@cocotb.test()
+async def test_manual_4_2_subroutine_called_from_two_places(dut):
+    # Manual 4.2: subroutine IN adds 1 to the 8-bit number in R0 R1; called from 0x3C0 and 0x401
+    source = """
+        ORG 0
+        JUN MAIN
+        ORG 0x3BE
+    MAIN, FIM 0P 0x2F           / R0 R1 = 0x2F
+        ORG 0x3C0
+        JMS IN                  / first call: 0x2F -> 0x30 (carry into R0)
+        ORG 0x3C2
+        JUN SECOND
+        ORG 0x401
+    SECOND, JMS IN              / second call: 0x30 -> 0x31 (no carry)
+        ORG 0x403
+        LD 0                    / acc = R0
+    S1, JUN S1
+        ORG 0x500
+    IN, XCH 1
+        IAC
+        XCH 1
+        JCN 10 NC               / jump if carry = 0
+        INC 0
+    NC, BBL 0
+    """
+    rom = assemble(source)
+    acc, cy = await run(dut, rom, steps=100)
+    assert acc == 3                                   # R0 = 3
+    rom = assemble(source.replace("LD 0 ", "LD 1 "))   # same program, now read R1
+    acc, cy = await run(dut, rom, steps=100, clock=False)
+    assert acc == 1                                   # R1 = 1 (0x31)
