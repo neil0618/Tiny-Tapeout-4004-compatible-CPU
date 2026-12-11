@@ -468,7 +468,6 @@ FIXED = {"NOP": 0x00, "WRM": 0xE0, "WMP": 0xE1, "WRR": 0xE2, "WPM": 0xE3, "WR0":
 WITH_REG = {"INC": 0x60, "ADD": 0x80, "SUB": 0x90, "LD": 0xA0, "XCH": 0xB0, "LDM": 0xD0, "BBL": 0xC0}
 WITH_PAIR = {"SRC": 0x21, "FIN": 0x30, "JIN": 0x31}
 
-
 def assemble(source):
     """Assemble a listing written like the manual's (ORG, labels ending in a comma). Returns a ROM."""
     lines = []                                    # (address, mnemonic, operands)
@@ -519,7 +518,6 @@ def assemble(source):
         rom[addr:addr + len(code)] = bytes(code)
     return rom
 
-
 @cocotb.test()
 async def test_manual_4_1_page_boundary(dut):
     # Manual 4.1 / 3.7.3: a JCN in the last two bytes of a page jumps to the NEXT page
@@ -538,7 +536,6 @@ async def test_manual_4_1_page_boundary(dut):
     """)
     acc, cy = await run(dut, rom)
     assert acc == 7
-
 
 @cocotb.test()
 async def test_manual_3_jin_at_page_end(dut):
@@ -559,7 +556,6 @@ async def test_manual_3_jin_at_page_end(dut):
     # FIM at 0, JUN at 2 -> GO; but GO is reached through JUN (target 0x0FF)
     acc, cy = await run(dut, rom)
     assert acc == 7
-
 
 @cocotb.test()
 async def test_manual_3_isz_at_page_end(dut):
@@ -582,7 +578,6 @@ async def test_manual_3_isz_at_page_end(dut):
     acc, cy = await run(dut, rom)
     assert acc == 7
 
-
 @cocotb.test()
 async def test_manual_3_fin_at_page_end(dut):
     # Manual 3.3.2: FIN in the last location of a page reads from the NEXT page (0x13C, not 0x03C)
@@ -601,7 +596,6 @@ async def test_manual_3_fin_at_page_end(dut):
     """)
     acc, cy = await run(dut, rom)
     assert acc == 6
-
 
 @cocotb.test()
 async def test_manual_4_2_subroutine_called_from_two_places(dut):
@@ -634,3 +628,106 @@ async def test_manual_4_2_subroutine_called_from_two_places(dut):
     rom = assemble(source.replace("LD 0 ", "LD 1 "))   # same program, now read R1
     acc, cy = await run(dut, rom, steps=100, clock=False)
     assert acc == 1                                   # R1 = 1 (0x31)
+
+
+
+@cocotb.test()
+async def test_manual_4_3_branch_table(dut):
+    # Manual 4.3: the accumulator holds 0000/0001/0010/0100/1000 -> routine 0..4, anything else -> error
+    source = """
+        ORG 0
+        LDM VALUE
+        JUN ST
+        ORG 0x10
+    ST, KBP                     / convert accumulator to branch table index
+        IAC                     / if 1111 (error) this makes it 0
+        JCN 4 ERR               / jump if IAC produced zero
+        DAC                     / OK, restore accumulator
+        FIM 0P BTL              / R0 R1 = address of the branch table
+        CLC
+        ADD 1                   / add the index to the table address
+        XCH 1
+        JCN 10 NC               / jump if no carry
+        INC 0
+    NC, FIN 0P                  / R0 R1 = address of the routine
+        JIN 0P                  / jump to it
+    BTL, DB RT0
+        DB RT1
+        DB RT2
+        DB RT3
+        DB RT4
+    ERR, LDM 9
+    SE, JUN SE
+        ORG 0x40
+    RT0, LDM 10
+    S0, JUN S0
+        ORG 0x48
+    RT1, LDM 11
+    S1, JUN S1
+        ORG 0x50
+    RT2, LDM 12
+    S2, JUN S2
+        ORG 0x58
+    RT3, LDM 13
+    S3, JUN S3
+        ORG 0x60
+    RT4, LDM 14
+    S4, JUN S4
+    """
+    first = True
+    for value, expected in [(0, 10), (1, 11), (2, 12), (4, 13), (8, 14), (3, 9), (6, 9), (15, 9)]:
+        rom = assemble(source.replace("VALUE", str(value)))
+        acc, cy = await run(dut, rom, steps=100, clock=first)
+        first = False
+        assert acc == expected, f"accumulator {value:04b}: got {acc}, expected {expected}"
+
+def logic_source(extra, get_bit="        LDM 0\n"):
+    """Manual 4.4: bit-by-bit logic subroutine. R0 and R1 in, result in R0.
+    The AND listing in the manual has no LDM 0 before the second XCH 1, the OR and XOR listings do."""
+    return f"""
+        ORG 0
+        FIM 0P VALUE
+        JMS SUB
+        LD 0
+    S0, JUN S0
+        ORG 0x100
+    SUB, FIM 1P 11              / R2 = 0, R3 = 11 (counts four bits)
+    L1, LDM 0
+        XCH 0
+        RAL
+        XCH 0
+        INC 3
+        XCH 3
+        JCN 4 L2                / done when R3 wraps to 0
+        XCH 3
+        RAR
+        XCH 2
+{get_bit}        XCH 1
+        RAL
+        XCH 1
+        RAR
+        ADD 2
+{extra}
+    L2, BBL 0
+    """
+
+AND_TAIL = "        JUN L1"
+OR_TAIL = "        JCN 2 L1\n        RAL\n        JUN L1"
+XOR_TAIL = "        RAL\n        JUN L1"
+
+@cocotb.test()
+async def test_manual_4_4_logic_operations(dut):
+    # The first pair of each operation is the manual's own example
+    cases = [("AND", logic_source(AND_TAIL, get_bit=""), lambda a, b: a & b,
+              [(0b1110, 0b0011), (0xF, 0xF), (0xA, 0x5), (0xC, 0xA)]),
+             ("OR", logic_source(OR_TAIL), lambda a, b: a | b,
+              [(0b0100, 0b0011), (0x0, 0x0), (0xA, 0x5), (0x8, 0x1)]),
+             ("XOR", logic_source(XOR_TAIL), lambda a, b: a ^ b,
+              [(0b0011, 0b0010), (0xF, 0xF), (0xA, 0x5), (0xC, 0xA)])]
+    first = True
+    for name, source, python_op, pairs in cases:
+        for a, b in pairs:
+            rom = assemble(source.replace("VALUE", str((a << 4) | b)))
+            acc, cy = await run(dut, rom, steps=250, clock=first)
+            first = False
+            assert acc == python_op(a, b), f"{name} {a:04b} {b:04b}: got {acc:04b}, expected {python_op(a, b):04b}"
