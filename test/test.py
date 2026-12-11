@@ -454,6 +454,13 @@ async def test_ram_port_and_wpm(dut):
     assert io.ram_ports == {(0, 2): 4}
     assert io.wpm == [9]
 
+@cocotb.test()
+async def test_two_wpm_in_a_row(dut):
+    # The manual says WPM must come in pairs. The core just sends one nibble per WPM; pairing is the host's job.
+    io = RamIo()
+    rom = load([0x20, 0x80, 0x21, 0xD9, 0xE3, 0xD5, 0xE3])    # SRC chip 2, LDM 9, WPM, LDM 5, WPM
+    await run(dut, rom, io=io)
+    assert io.wpm == [9, 5]
 
 
 # ----------------------------------------------------------------------------
@@ -495,6 +502,7 @@ def assemble(source):
         return labels[word] if word in labels else int(word, 0)
 
     rom = bytearray(4096)
+    used = set()
     for addr, mnemonic, ops in lines:
         if mnemonic in FIXED:
             code = [FIXED[mnemonic]]
@@ -515,6 +523,10 @@ def assemble(source):
             code = [value(ops[0]) & 0xFF]
         else:
             raise ValueError(f"unknown mnemonic {mnemonic}")
+        for a in range(addr, addr + len(code)):
+            if a in used:
+                raise ValueError(f"two instructions overlap at {a:#x}")
+            used.add(a)
         rom[addr:addr + len(code)] = bytes(code)
     return rom
 
@@ -563,7 +575,7 @@ async def test_manual_3_isz_at_page_end(dut):
     rom = assemble("""
         ORG 0
         JUN START
-        ORG 0x3FD
+        ORG 0x3FC
     START, LDM 1
         XCH 3                   / R3 = 1, so ISZ makes it 2 (not zero): jump
         ORG 0x3FE
