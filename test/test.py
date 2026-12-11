@@ -42,6 +42,14 @@ def load(program):
     rom[0:len(program)] = bytes(program)
     return rom
 
+def put(rom, addr, program):
+    """Write a list of bytes into the ROM starting at a given address."""
+    rom[addr:addr + len(program)] = bytes(program)
+
+def halt(addr):
+    """JUN to itself: the chip spins here forever, so acc stays put."""
+    return [0x40 | (addr >> 8), addr & 0xFF]
+
 
 
 @cocotb.test()
@@ -77,3 +85,53 @@ async def test_inc_wrap_keeps_carry(dut):
     acc, cy = await run(dut, rom)
     assert acc == 0   # R5 wrapped from 15 to 0 (acc was 9 before, so this proves LD worked)
     assert cy == 1    # INC must not touch the carry
+
+@cocotb.test()
+async def test_jun(dut):
+    rom = load([0x40, 0x10])                # 0x000: JUN 0x010
+    put(rom, 0x002, [0xD1] + halt(0x003))   # skipped path: LDM 1, spin
+    put(rom, 0x010, [0xD7] + halt(0x011))   # target: LDM 7, spin
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+@cocotb.test()
+async def test_jms_bbl(dut):
+    rom = load([0x50, 0x20])                # 0x000: JMS 0x020
+    put(rom, 0x002, [0xF2] + halt(0x003))   # return lands here: IAC, spin
+    put(rom, 0x020, [0xC5])                 # subroutine: BBL 5 (return with acc=5)
+    acc, cy = await run(dut, rom)
+    assert acc == 6                         # 5 from BBL, +1 from IAC after returning
+
+@cocotb.test()
+async def test_jms_nested(dut):
+    rom = load([0x50, 0x10])                           # main: JMS A
+    put(rom, 0x002, [0xA1] + halt(0x003))              # after all returns: LD R1, spin
+    put(rom, 0x010, [0x50, 0x20, 0x61, 0xC0])          # A: JMS B, INC R1, BBL 0
+    put(rom, 0x020, [0x50, 0x30, 0x61, 0xC0])          # B: JMS C, INC R1, BBL 0
+    put(rom, 0x030, [0x61, 0xC0])                      # C: INC R1, BBL 0
+    acc, cy = await run(dut, rom)
+    assert acc == 3                         # R1 was incremented once by each of C, B, A
+
+@cocotb.test()
+async def test_jcn_taken(dut):
+    rom = load([0x14, 0x10])                # JCN "acc is zero" -> 0x010 (acc is 0 after reset)
+    put(rom, 0x002, [0xD1] + halt(0x003))   # skipped path
+    put(rom, 0x010, [0xD7] + halt(0x011))   # target
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+@cocotb.test()
+async def test_jcn_not_taken(dut):
+    rom = load([0xD3, 0x14, 0x20])          # LDM 3, JCN "acc is zero" -> 0x020 (acc is 3, no jump)
+    put(rom, 0x003, [0xD7] + halt(0x004))   # fall-through path: LDM 7, spin
+    put(rom, 0x020, [0xD1] + halt(0x021))   # wrong path
+    acc, cy = await run(dut, rom)
+    assert acc == 7
+
+@cocotb.test()
+async def test_isz_loop(dut):
+    rom = load([0xDC, 0xB0])                # LDM 12, XCH R0 (R0 = 12)
+    put(rom, 0x002, [0x61, 0x70, 0x02])     # loop: INC R1, ISZ R0 -> back to 0x002
+    put(rom, 0x005, [0xA1] + halt(0x006))   # after loop: LD R1, spin
+    acc, cy = await run(dut, rom)
+    assert acc == 4                         # R0 goes 12->13->14->15->0, so 4 passes
