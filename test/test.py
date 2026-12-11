@@ -192,3 +192,105 @@ async def test_fin_low_nibble(dut):
     rom[0x040] = 0xA5
     acc, cy = await run(dut, rom)
     assert acc == 0x5
+
+@cocotb.test()
+async def test_add(dut):
+    rom = load([0xD5, 0xB1, 0xD3, 0x81])    # R1 = 5, acc = 3, ADD R1
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (8, 0)
+
+@cocotb.test()
+async def test_add_carry_out(dut):
+    rom = load([0xD9, 0xB1, 0xD9, 0x81])    # R1 = 9, acc = 9, ADD R1: 18 = 2 with carry
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (2, 1)
+
+@cocotb.test()
+async def test_add_carry_in(dut):
+    rom = load([0xD2, 0xB1, 0xFA, 0xD3, 0x81])  # R1 = 2, STC, acc = 3, ADD R1: 3+2+1 = 6
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (6, 0)
+
+@cocotb.test()
+async def test_sub_no_borrow(dut):
+    rom = load([0xD3, 0xB1, 0xD5, 0x91])    # R1 = 3, acc = 5, SUB R1: 5-3 = 2, carry 1 = no borrow
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (2, 1)
+
+@cocotb.test()
+async def test_sub_borrow(dut):
+    rom = load([0xD5, 0xB1, 0xD3, 0x91])    # R1 = 5, acc = 3, SUB R1: 3-5 = -2 = 14, carry 0 = borrow
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (14, 0)
+
+@cocotb.test()
+async def test_iac_wrap(dut):
+    rom = load([0xDF, 0xF2])                # LDM 15, IAC: wraps to 0 with carry
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (0, 1)
+
+@cocotb.test()
+async def test_dac_borrow(dut):
+    rom = load([0xD0, 0xF8])                # LDM 0, DAC: wraps to 15, carry 0 = borrow
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (15, 0)
+
+@cocotb.test()
+async def test_cma(dut):
+    rom = load([0xD5, 0xF4])                # LDM 5 (0101), CMA: 1010
+    acc, cy = await run(dut, rom)
+    assert acc == 0xA
+
+@cocotb.test()
+async def test_ral(dut):
+    rom = load([0xD5, 0xFA, 0xF5])          # LDM 5 (0101), STC, RAL: acc 1011, carry gets old top bit (0)
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (0xB, 0)
+
+@cocotb.test()
+async def test_rar(dut):
+    rom = load([0xD5, 0xFA, 0xF6])          # LDM 5 (0101), STC, RAR: acc 1010, carry gets old bottom bit (1)
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (0xA, 1)
+
+@cocotb.test()
+async def test_tcc(dut):
+    rom = load([0xFA, 0xF7])                # STC, TCC: acc = 1, carry cleared
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (1, 0)
+
+@cocotb.test()
+async def test_tcs(dut):
+    rom = load([0xFA, 0xF9])                # STC, TCS: acc = 10, carry cleared
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (10, 0)
+
+@cocotb.test()
+async def test_clb(dut):
+    rom = load([0xFA, 0xD7, 0xF0])          # STC, LDM 7, CLB: both cleared
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (0, 0)
+
+@cocotb.test()
+async def test_cmc(dut):
+    rom = load([0xF3])                      # CMC with carry 0: carry becomes 1
+    acc, cy = await run(dut, rom)
+    assert cy == 1
+
+@cocotb.test()
+async def test_daa_bcd_add(dut):
+    rom = load([0xD5, 0xB1, 0xD8, 0x81, 0xFB])  # 8 + 5 = 13 (0xD), DAA fixes it to BCD 13: acc 3, carry 1
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (3, 1)
+
+@cocotb.test()
+async def test_kbp_one_hot(dut):
+    rom = load([0xD4, 0xFC])                # LDM 4 (0100), KBP: -> 3
+    acc, cy = await run(dut, rom)
+    assert acc == 3
+
+@cocotb.test()
+async def test_kbp_invalid(dut):
+    rom = load([0xD6, 0xFC])                # LDM 6 (two bits set), KBP: -> 15 (error code)
+    acc, cy = await run(dut, rom)
+    assert acc == 15
