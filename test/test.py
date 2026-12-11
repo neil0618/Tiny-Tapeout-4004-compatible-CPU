@@ -5,6 +5,37 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, FallingEdge
 
+class RamIo:
+    """Fake RAM and I/O chips (4002 style), played by the test."""
+
+    def __init__(self):
+        self.ram = {}         # main memory characters: (bank, src address) -> nibble
+        self.status = {}      # status characters: (bank, chip*4+register, 0..3) -> nibble
+        self.rom_ports = {}   # ROM I/O ports: chip number -> nibble (WRR writes, RDR reads)
+        self.ram_ports = {}   # RAM output ports: (bank, chip) -> nibble (WMP writes)
+        self.wpm = []         # nibbles written by WPM
+
+    def write(self, addr, sel, data):
+        bank, src = addr >> 8, addr & 0xFF
+        if sel == 0:
+            self.ram[(bank, src)] = data                  # WRM
+        elif sel == 1:
+            self.ram_ports[(bank, src >> 6)] = data       # WMP
+        elif sel == 2:
+            self.rom_ports[src >> 4] = data               # WRR
+        elif sel == 3:
+            self.wpm.append(data)                         # WPM
+        elif 4 <= sel <= 7:
+            self.status[(bank, src >> 4, sel - 4)] = data  # WR0-WR3
+
+    def read(self, addr, sel):
+        bank, src = addr >> 8, addr & 0xFF
+        if sel in (8, 9, 0xB):                            # SBM, RDM, ADM
+            return self.ram.get((bank, src), 0)
+        if sel == 0xA:                                    # RDR
+            return self.rom_ports.get(src >> 4, 0)
+        return self.status.get((bank, src >> 4, sel - 12), 0)  # RD0-RD3
+
 async def reset(dut):
     dut.ena.value = 1
     dut.ui_in.value = 0
@@ -13,29 +44,42 @@ async def reset(dut):
     await ClockCycles(dut.clk, 5)
     dut.rst_n.value = 1          # released right after a rising edge, so we are in phase 0
 
-async def step(dut, rom, io_in=0):
+async def step(dut, rom, io_in=0, io=None):
     """One CPU step = 4 clocks. Returns (rom_addr, io_en, acc, cy)."""
     await FallingEdge(dut.clk)   # phase 0: ROM address
     rom_addr = ((int(dut.uio_out.value) & 0x0F) << 8) | int(dut.uo_out.value)
 
-    await FallingEdge(dut.clk)   # phase 1: io flags, now we answer
+    await FallingEdge(dut.clk)   # phase 1: io flags, I/O address
     io_en = int(dut.uio_out.value[3])    # read bit 3 only: other bits can be X after reset
-    dut.ui_in.value = (io_in & 0x0F) if io_en else rom[rom_addr]
+    if io_en:
+        io_wr = int(dut.uio_out.value[4])
+        io_addr = ((int(dut.uio_out.value) & 0x07) << 8) | int(dut.uo_out.value)
+    else:
+        dut.ui_in.value = rom[rom_addr]  # a ROM byte for the CPU
 
-    await FallingEdge(dut.clk)   # phase 2: io_sel and io_wdata, unused for now
+    await FallingEdge(dut.clk)   # phase 2: io_sel and io_wdata
+    if io_en:
+        uo = int(dut.uo_out.value)
+        io_sel, io_wdata = uo >> 4, uo & 0x0F
+        if io is None:
+            dut.ui_in.value = io_in & 0x0F
+        elif io_wr:
+            io.write(io_addr, io_sel, io_wdata)
+        else:
+            dut.ui_in.value = io.read(io_addr, io_sel)
 
     await FallingEdge(dut.clk)   # phase 3: acc and carry
     uo = int(dut.uo_out.value)
     return rom_addr, io_en, uo & 0x0F, (uo >> 4) & 1
 
-async def run(dut, rom, steps=40, io_in=0, test_n=1, clock=True):
+async def run(dut, rom, steps=40, io_in=0, test_n=1, clock=True, io=None):
     """Reset the chip, run a fixed number of steps, return the final (acc, cy)."""
     if clock:
         cocotb.start_soon(Clock(dut.clk, 10, unit="us").start())
     await reset(dut)
     dut.uio_in.value = test_n << 7   # TEST pin level (1 = not asserted)
     for _ in range(steps):
-        _, _, acc, cy = await step(dut, rom, io_in)
+        _, _, acc, cy = await step(dut, rom, io_in, io)
     return acc, cy
 
 def load(program):
@@ -334,3 +378,78 @@ async def test_kbp_table(dut):
         acc, cy = await run(dut, load([0xD0 | value, 0xFC]), clock=first)
         first = False
         assert acc == expected, f"KBP of {value} gave {acc}, expected {expected}"
+
+SRC_35 = [0x20, 0x35, 0x21]     # FIM R0R1 = 0x35, SRC R0R1: RAM address 0x35 (chip 0, register 3, character 5)
+
+@cocotb.test()
+async def test_wrm_rdm(dut):
+    io = RamIo()
+    rom = load(SRC_35 + [0xD9, 0xE0, 0xD0, 0xE9])   # LDM 9, WRM, LDM 0, RDM
+    acc, cy = await run(dut, rom, io=io)
+    assert io.ram[(0, 0x35)] == 9           # WRM wrote 9 to the right address
+    assert acc == 9                         # RDM read it back
+
+@cocotb.test()
+async def test_dcl_selects_bank(dut):
+    io = RamIo()
+    rom = load([0xD5, 0xFD] + SRC_35 + [0xD7, 0xE0])  # LDM 5, DCL, SRC, LDM 7, WRM
+    await run(dut, rom, io=io)
+    assert io.ram == {(5, 0x35): 7}         # written in bank 5 and nowhere else
+
+@cocotb.test()
+async def test_status_characters(dut):
+    io = RamIo()
+    rom = load(SRC_35 + [0xD3, 0xE6, 0xD0, 0xEE])   # LDM 3, WR2, LDM 0, RD2
+    acc, cy = await run(dut, rom, io=io)
+    assert io.status == {(0, 0x3, 2): 3}    # status character 2 of chip 0, register 3
+    assert acc == 3
+
+@cocotb.test()
+async def test_status_characters_all_four(dut):
+    io = RamIo()
+    rom = load(SRC_35 + [0xD1, 0xE4, 0xD2, 0xE5, 0xD3, 0xE6, 0xD4, 0xE7,   # WR0..WR3 = 1..4
+                         0xD0, 0xEC, 0xB1, 0xD0, 0xED, 0xB2, 0xD0, 0xEE, 0xB3, 0xD0, 0xEF,  # RD0..RD3
+                         0x81, 0x82, 0x83])  # acc = RD3 + R1 + R2 + R3 = 4 + 1 + 2 + 3
+    acc, cy = await run(dut, rom, steps=80, io=io)   # long program: needs more than 40 steps
+    assert io.status == {(0, 3, 0): 1, (0, 3, 1): 2, (0, 3, 2): 3, (0, 3, 3): 4}
+    assert acc == 10
+
+@cocotb.test()
+async def test_adm(dut):
+    io = RamIo()
+    io.ram[(0, 0x35)] = 5
+    rom = load(SRC_35 + [0xD4, 0xEB])       # LDM 4, ADM: 4 + 5 = 9
+    acc, cy = await run(dut, rom, io=io)
+    assert (acc, cy) == (9, 0)
+
+@cocotb.test()
+async def test_adm_carry_in(dut):
+    io = RamIo()
+    io.ram[(0, 0x35)] = 5
+    rom = load(SRC_35 + [0xFA, 0xD4, 0xEB]) # STC, LDM 4, ADM: 4 + 5 + 1 = 10
+    acc, cy = await run(dut, rom, io=io)
+    assert (acc, cy) == (10, 0)
+
+@cocotb.test()
+async def test_sbm(dut):
+    io = RamIo()
+    io.ram[(0, 0x35)] = 3
+    rom = load(SRC_35 + [0xD5, 0xE8])       # LDM 5, SBM: 5 - 3 = 2, carry 1 = no borrow
+    acc, cy = await run(dut, rom, io=io)
+    assert (acc, cy) == (2, 1)
+
+@cocotb.test()
+async def test_rom_port(dut):
+    io = RamIo()
+    rom = load([0x20, 0x30, 0x21, 0xD6, 0xE2, 0xD0, 0xEA])  # SRC chip 3, LDM 6, WRR, LDM 0, RDR
+    acc, cy = await run(dut, rom, io=io)
+    assert io.rom_ports == {3: 6}
+    assert acc == 6
+
+@cocotb.test()
+async def test_ram_port_and_wpm(dut):
+    io = RamIo()
+    rom = load([0x20, 0x80, 0x21, 0xD4, 0xE1, 0xD9, 0xE3])  # SRC chip 2, LDM 4, WMP, LDM 9, WPM
+    await run(dut, rom, io=io)
+    assert io.ram_ports == {(0, 2): 4}
+    assert io.wpm == [9]
