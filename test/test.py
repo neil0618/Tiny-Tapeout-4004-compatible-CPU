@@ -28,9 +28,10 @@ async def step(dut, rom, io_in=0):
     uo = int(dut.uo_out.value)
     return rom_addr, io_en, uo & 0x0F, (uo >> 4) & 1
 
-async def run(dut, rom, steps=40, io_in=0, test_n=1):
+async def run(dut, rom, steps=40, io_in=0, test_n=1, clock=True):
     """Reset the chip, run a fixed number of steps, return the final (acc, cy)."""
-    cocotb.start_soon(Clock(dut.clk, 10, unit="us").start())
+    if clock:
+        cocotb.start_soon(Clock(dut.clk, 10, unit="us").start())
     await reset(dut)
     dut.uio_in.value = test_n << 7   # TEST pin level (1 = not asserted)
     for _ in range(steps):
@@ -294,3 +295,42 @@ async def test_kbp_invalid(dut):
     rom = load([0xD6, 0xFC])                # LDM 6 (two bits set), KBP: -> 15 (error code)
     acc, cy = await run(dut, rom)
     assert acc == 15
+
+@cocotb.test()
+async def test_tcs_no_carry(dut):
+    rom = load([0xF9])                      # TCS with carry 0: acc = 9
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (9, 0)
+
+@cocotb.test()
+async def test_clc(dut):
+    rom = load([0xFA, 0xF1])                # STC, CLC: carry cleared
+    acc, cy = await run(dut, rom)
+    assert cy == 0
+
+@cocotb.test()
+async def test_daa_no_adjust(dut):
+    rom = load([0xD9, 0xFB])                # acc = 9 is a valid BCD digit: DAA does nothing
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (9, 0)
+
+@cocotb.test()
+async def test_daa_ten(dut):
+    rom = load([0xDA, 0xFB])                # acc = 10 is not a BCD digit: +6 = 16 -> acc 0, carry 1
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (0, 1)
+
+@cocotb.test()
+async def test_daa_carry_in(dut):
+    rom = load([0xD1, 0xFA, 0xFB])          # acc = 1, carry set: DAA adds 6 -> 7, carry stays 1
+    acc, cy = await run(dut, rom)
+    assert (acc, cy) == (7, 1)
+
+@cocotb.test()
+async def test_kbp_table(dut):
+    # KBP maps a one-hot input to its bit position (1-4), 0 to 0, and anything else to 15
+    first = True
+    for value, expected in [(0, 0), (1, 1), (2, 2), (4, 3), (8, 4), (3, 15), (6, 15), (15, 15)]:
+        acc, cy = await run(dut, load([0xD0 | value, 0xFC]), clock=first)
+        first = False
+        assert acc == expected, f"KBP of {value} gave {acc}, expected {expected}"
