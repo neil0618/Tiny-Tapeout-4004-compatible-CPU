@@ -877,3 +877,108 @@ async def test_manual_4_8_decimal_subtraction(dut):
         await run(dut, rom, steps=400, clock=first, io=io)
         first = False
         assert read_register(io, 0) == digits(a - b, 10), f"{a} - {b}"
+
+
+
+# ---------------------------------------------------------------------------
+# Register file, register pairs, and the call stack
+# ---------------------------------------------------------------------------
+
+@cocotb.test()
+async def test_all_sixteen_registers(dut):
+    # Give every register its own value (LDM + XCH), then read each one back (LD)
+    setup = []
+    for r in range(16):
+        setup += [0xD0 | ((r + 1) & 0xF), 0xB0 | r]     # LDM r+1, XCH Rr
+    first = True
+    for r in range(16):
+        acc, cy = await run(dut, load(setup + [0xA0 | r]), steps=100, clock=first)   # then LD Rr
+        first = False
+        assert acc == (r + 1) & 0xF, f"R{r}"
+
+
+@cocotb.test()
+async def test_inc_every_register(dut):
+    # INC register r exactly r+1 times, for every register, then read each back (R15 wraps to 0)
+    setup = []
+    for r in range(16):
+        setup += [0x60 | r] * (r + 1)                   # INC Rr, r+1 times
+    first = True
+    for r in range(16):
+        acc, cy = await run(dut, load(setup + [0xA0 | r]), steps=300, clock=first)
+        first = False
+        assert acc == (r + 1) & 0xF, f"R{r}"
+
+
+@cocotb.test()
+async def test_fim_every_pair(dut):
+    # FIM into all 8 register pairs: pair p gets high nibble p and low nibble 15-p
+    setup = []
+    for p in range(8):
+        setup += [0x20 | (p << 1), (p << 4) | (15 - p)]  # FIM pP, p<<4 | 15-p
+    first = True
+    for r in range(16):
+        expected = r // 2 if r % 2 == 0 else 15 - r // 2  # even register = high nibble
+        acc, cy = await run(dut, load(setup + [0xA0 | r]), steps=60, clock=first)
+        first = False
+        assert acc == expected, f"R{r}"
+
+
+@cocotb.test()
+async def test_src_every_pair(dut):
+    # SRC through each of the 8 register pairs, then write a different value to each address
+    io = RamIo()
+    program, expected = [], {}
+    for p in range(8):
+        address = (p * 0x21) & 0xFF
+        program += [0x20 | (p << 1), address,            # FIM pP, address
+                    0x21 | (p << 1),                     # SRC pP
+                    0xD0 | (p + 1),                      # LDM p+1
+                    0xE0]                                # WRM
+        expected[(0, address)] = p + 1
+    await run(dut, load(program), steps=150, io=io)
+    assert io.ram == expected
+
+
+@cocotb.test()
+async def test_fin_every_destination_pair(dut):
+    # FIN into each pair 1 to 7: loads the ROM byte at 0x40, and leaves R0 R1 (the address) alone
+    first = True
+    for p in range(1, 8):
+        for register, expected in [(2 * p, 0xA), (2 * p + 1, 0x5), (0, 0x4), (1, 0x0)]:
+            rom = load([0x20, 0x40,                       # FIM 0P 0x40
+                        0x30 | (p << 1),                  # FIN pP
+                        0xA0 | register])                 # LD register
+            rom[0x40] = 0xA5
+            acc, cy = await run(dut, rom, steps=60, clock=first)
+            first = False
+            assert acc == expected, f"FIN {p}P, R{register}"
+
+
+@cocotb.test()
+async def test_four_nested_calls(dut):
+    # Four JMS in a row. The stack holds only 3 addresses, so the outermost one is lost, but the
+    # three innermost returns must work. The outermost routine therefore never executes BBL.
+    rom = assemble("""
+        ORG 0
+        JMS A
+    S0, JUN S0
+        ORG 0x100
+    A,  JMS B
+        INC 1                   / A: runs after B returns (the 3rd return)
+        LD 1                    / acc = how many routines ran their INC
+    S1, JUN S1                  / A never returns
+        ORG 0x200
+    B,  JMS C
+        INC 1
+        BBL 0
+        ORG 0x300
+    C,  JMS D
+        INC 1
+        BBL 0
+        ORG 0x400
+    D,  INC 1
+        BBL 0
+    """)
+    acc, cy = await run(dut, rom, steps=100)
+    assert acc == 4                                       # D, C, B and A each ran INC once
