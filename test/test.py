@@ -731,3 +731,137 @@ async def test_manual_4_4_logic_operations(dut):
             acc, cy = await run(dut, rom, steps=250, clock=first)
             first = False
             assert acc == python_op(a, b), f"{name} {a:04b} {b:04b}: got {acc:04b}, expected {python_op(a, b):04b}"
+
+
+
+# The manual's 16-digit routines (4.5 to 4.8). Numbers sit in RAM chip 0, registers 0 and 1,
+# least significant digit first. "DAA_LINE" is empty for the hex routine and DAA for the decimal one.
+ADD_ROUTINE = """
+        ORG 0
+        JMS AD
+    S0, JUN S0
+        ORG 0x100
+    AD, FIM 2P 0                / R4 R5 = RAM register 0, character 0
+        FIM 3P 16               / R6 R7 = RAM register 1, character 0
+        CLB
+        XCH 8                   / digit counter = 0
+    AD1, SRC 2P                 / select RAM register 0
+        RDM                     / read digit
+        SRC 3P                  / select RAM register 1
+        ADM                     / add digit and carry
+DAA_LINE
+        WRM                     / write result to register 1
+        INC 5
+        INC 7
+        ISZ 8 AD1               / until 16 digits are done
+    OVR, BBL 0
+"""
+
+SUB_ROUTINE = """
+        ORG 0
+        JMS SB
+    S0, JUN S0
+        ORG 0x100
+    SB, FIM 2P 0
+        FIM 3P 16
+        CLB
+        XCH 8
+        STC                     / carry = 1
+    SB1, CMC                    / complement carry
+        SRC 2P
+        RDM                     / digit of the minuend
+        SRC 3P
+        SBM                     / subtract digit and borrow
+        WRM                     / write result to register 1
+        INC 5
+        INC 7
+        ISZ 8 SB1
+    OV, BBL 0
+"""
+
+DECIMAL_SUB_ROUTINE = """
+        ORG 0
+        JMS SD
+    S0, JUN S0
+        ORG 0x100
+    SD, FIM 2P 0
+        FIM 3P 16
+        CLB
+        XCH 8
+        STC                     / carry = 1
+    SD1, TCS                    / accumulator = 9 or 10
+        SRC 3P
+        SBM                     / 9's or 10's complement of the subtrahend digit
+        CLC
+        SRC 2P
+        ADM                     / add the minuend digit
+        DAA                     / adjust and set the borrow
+        WRM                     / result replaces the minuend, register 0
+        INC 5
+        INC 7
+        ISZ 8 SD1
+    DN, BBL 0
+"""
+
+def digits(number, base, count=16):
+    """A number as a list of digits, least significant first, padded with zeros."""
+    return [(number // base ** i) % base for i in range(count)]
+
+def fill(io, register, number, base):
+    for i, d in enumerate(digits(number, base)):
+        io.ram[(0, (register << 4) | i)] = d
+
+def read_register(io, register):
+    return [io.ram.get((0, (register << 4) | i), 0) for i in range(16)]
+
+@cocotb.test()
+async def test_manual_4_5_hex_addition(dut):
+    # The manual's example: 381C + 69F2 = A20E. Second case: a carry that runs through four digits.
+    rom = assemble(ADD_ROUTINE.replace("DAA_LINE", ""))
+    first = True
+    for a, b in [(0x381C, 0x69F2), (0xFFFF, 0x0001)]:
+        io = RamIo()
+        fill(io, 0, a, 16)
+        fill(io, 1, b, 16)
+        await run(dut, rom, steps=400, clock=first, io=io)
+        first = False
+        assert read_register(io, 1) == digits(a + b, 16), f"{a:X} + {b:X}"
+
+@cocotb.test()
+async def test_manual_4_6_hex_subtraction(dut):
+    # The manual's example: 54BA - 14F6 = 3FC4. Second case: a borrow that runs through three digits.
+    rom = assemble(SUB_ROUTINE)
+    first = True
+    for a, b in [(0x54BA, 0x14F6), (0x1000, 0x0001)]:
+        io = RamIo()
+        fill(io, 0, a, 16)
+        fill(io, 1, b, 16)
+        await run(dut, rom, steps=400, clock=first, io=io)
+        first = False
+        assert read_register(io, 1) == digits(a - b, 16), f"{a:X} - {b:X}"
+
+@cocotb.test()
+async def test_manual_4_7_decimal_addition(dut):
+    # The manual's example: 469 + 329 = 798 (inserting DAA after ADM). Second case: 99 + 1 = 100.
+    rom = assemble(ADD_ROUTINE.replace("DAA_LINE", "        DAA"))
+    first = True
+    for a, b in [(469, 329), (99, 1)]:
+        io = RamIo()
+        fill(io, 0, a, 10)
+        fill(io, 1, b, 10)
+        await run(dut, rom, steps=400, clock=first, io=io)
+        first = False
+        assert read_register(io, 1) == digits(a + b, 10), f"{a} + {b}"
+
+@cocotb.test()
+async def test_manual_4_8_decimal_subtraction(dut):
+    # The manual's example: 51 - 38 = 13. Second case: 100 - 1 = 99 (a borrow through two digits).
+    rom = assemble(DECIMAL_SUB_ROUTINE)
+    first = True
+    for a, b in [(51, 38), (100, 1)]:
+        io = RamIo()
+        fill(io, 0, a, 10)
+        fill(io, 1, b, 10)
+        await run(dut, rom, steps=400, clock=first, io=io)
+        first = False
+        assert read_register(io, 0) == digits(a - b, 10), f"{a} - {b}"
